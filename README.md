@@ -110,6 +110,7 @@ python -m ruff format --check .
 - `POST /convert?format=<extension>` accepts one multipart `file` and supports the same dropdown-selected single-file conversions as AI mode.
 - `POST /ai-convert?format=<extension>` accepts one multipart `file` and converts it to the selected dropdown format. Optional query parameters are `quality`, `compression`, and `compress=any`. It supports image, PDF, Office, text, media, and archive conversion pairs implemented by the service.
 - `POST /api/ocr` accepts one multipart image `file` and returns recognized English text as JSON. Images are limited to 10 MB and 40 megapixels.
+- `POST /api/remove-password` accepts a multipart `file` and its current `password`. It creates an unprotected copy of PDF, DOCX, PPTX, or XLSX files only; password guessing and removal of independent editing restrictions or rights management are not supported. Removing PDF encryption may remove restrictions attached to that encryption. Failed unlock attempts are limited to five per uploaded file per hour.
 - `POST /api/feedback` accepts a JSON feedback message and emails it to the configured feedback address. It validates message fields and limits each client to five messages per hour.
 - `POST /ai/convert?format=.jpg|.png|.docx|.pdf` accepts up to 20 mixed files in the
   `files` field and returns one ZIP containing the converted result for each file.

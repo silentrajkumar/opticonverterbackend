@@ -1,13 +1,15 @@
+import hashlib
 import os
 import re
+import shutil
 import smtplib
 import ssl
-import shutil
 import tempfile
 import time
 import zipfile
 from email.message import EmailMessage
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request, send_file
@@ -42,6 +44,12 @@ from .converters.pdf_converter import (
     pdf_split,
     pdf_to_editable_docx,
 )
+from .converters.document_security import (
+    MAX_PASSWORD_LENGTH,
+    PasswordRemovalError,
+    SUPPORTED_EXTENSIONS as PASSWORD_REMOVAL_EXTENSIONS,
+    remove_open_password,
+)
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
@@ -49,6 +57,8 @@ MAX_BATCH_FILES = 20
 MAX_OCR_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_OCR_PIXELS = 40_000_000
 MAX_FEEDBACK_LENGTH = 5_000
+PASSWORD_UNLOCK_FAILURE_LIMIT = 5
+PASSWORD_UNLOCK_FAILURE_WINDOW_SECONDS = 3600
 FEEDBACK_TOPICS = {
     "General feedback",
     "Report a problem",
@@ -56,6 +66,8 @@ FEEDBACK_TOPICS = {
     "Accessibility feedback",
 }
 FEEDBACK_RATE_LIMIT = {}
+PASSWORD_UNLOCK_FAILURES = {}
+PASSWORD_UNLOCK_FAILURES_LOCK = Lock()
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
@@ -90,6 +102,33 @@ def feedback_rate_limited(client_ip):
     recent.append(now)
     FEEDBACK_RATE_LIMIT[client_ip] = recent
     return False
+
+
+def password_unlock_rate_limited(document_fingerprint):
+    now = time.time()
+    with PASSWORD_UNLOCK_FAILURES_LOCK:
+        recent = [
+            failed_at
+            for failed_at in PASSWORD_UNLOCK_FAILURES.get(document_fingerprint, [])
+            if now - failed_at < PASSWORD_UNLOCK_FAILURE_WINDOW_SECONDS
+        ]
+        if recent:
+            PASSWORD_UNLOCK_FAILURES[document_fingerprint] = recent
+        else:
+            PASSWORD_UNLOCK_FAILURES.pop(document_fingerprint, None)
+        return len(recent) >= PASSWORD_UNLOCK_FAILURE_LIMIT
+
+
+def record_password_unlock_failure(document_fingerprint):
+    now = time.time()
+    with PASSWORD_UNLOCK_FAILURES_LOCK:
+        recent = [
+            failed_at
+            for failed_at in PASSWORD_UNLOCK_FAILURES.get(document_fingerprint, [])
+            if now - failed_at < PASSWORD_UNLOCK_FAILURE_WINDOW_SECONDS
+        ]
+        recent.append(now)
+        PASSWORD_UNLOCK_FAILURES[document_fingerprint] = recent
 
 
 def send_feedback_email(topic, name, reply_email, message, page):
@@ -239,6 +278,10 @@ def formats():
             },
             "ocr_engine": "tesseract",
             "ocr_endpoint_configured": bool(shutil.which("tesseract")),
+            "password_removal": {
+                "input": sorted(PASSWORD_REMOVAL_EXTENSIONS),
+                "requires_existing_password": True,
+            },
             "conversions": {
                 "images": {
                     "input": sorted(IMAGE_INPUTS),
@@ -374,6 +417,56 @@ def ai_mode_convert():
         checked_output(output)
         return send_result(directory, output, output.name)
     except (ValueError, RuntimeError, OSError, ConversionFailure) as exc:
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+        return fail(str(exc), 422)
+
+
+@app.post("/api/remove-password")
+def remove_document_password():
+    directory = None
+    try:
+        uploaded = request.files.get("file")
+        if not uploaded or not uploaded.filename:
+            raise ValueError("Upload a password-protected document.")
+        filename = Path(uploaded.filename.replace("\\", "/")).name
+        extension = Path(filename).suffix.lower()
+        if extension not in PASSWORD_REMOVAL_EXTENSIONS:
+            raise ValueError("Supported files are PDF, DOCX, PPTX, and XLSX.")
+        password = request.form.get("password", "")
+        if not password:
+            raise ValueError("Please enter the document's current password.")
+        if len(password) > MAX_PASSWORD_LENGTH:
+            raise ValueError(f"Passwords must be {MAX_PASSWORD_LENGTH} characters or fewer.")
+
+        directory = tempfile.mkdtemp(prefix="opticonverter-unlock-")
+        source = Path(directory) / f"source{extension}"
+        output = Path(directory) / f"unlocked{extension}"
+        uploaded.save(source)
+        if source.stat().st_size == 0:
+            raise ValueError("The uploaded file is empty.")
+        with source.open("rb") as source_file:
+            fingerprint = hashlib.file_digest(source_file, "sha256").hexdigest()
+        if password_unlock_rate_limited(fingerprint):
+            shutil.rmtree(directory, ignore_errors=True)
+            directory = None
+            return fail("Too many incorrect password attempts for this file. Try again later.", 429)
+        try:
+            remove_open_password(source, output, extension, password)
+        except PasswordRemovalError:
+            record_password_unlock_failure(fingerprint)
+            raise
+
+        checked_output(output)
+        download_name = f"{safe_stem(filename, 'document')}-unlocked{extension}"
+        response = send_result(directory, output, download_name)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except PasswordRemovalError as exc:
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+        return fail(str(exc), 422)
+    except (ValueError, RuntimeError, OSError, PdfReadError) as exc:
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
         return fail(str(exc), 422)

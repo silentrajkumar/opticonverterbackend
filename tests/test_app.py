@@ -1,4 +1,7 @@
+from io import BytesIO
+
 import pytest
+from pypdf import PdfReader, PdfWriter
 
 from opticonverterbackend.app import app
 
@@ -80,6 +83,131 @@ def test_formats_endpoint_describes_supported_operations():
         ".csv": [".pdf", ".xls", ".xlsx"],
     }
     assert ".md" in formats["conversions"]["documents"]["input"]
+    assert formats["password_removal"] == {
+        "input": [".docx", ".pdf", ".pptx", ".xlsx"],
+        "requires_existing_password": True,
+    }
+
+
+def encrypted_pdf(password):
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.encrypt(password)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def test_password_removal_unlocks_pdf_with_current_password(monkeypatch):
+    monkeypatch.setattr("opticonverterbackend.app.PASSWORD_UNLOCK_FAILURES", {})
+    response = app.test_client().post(
+        "/api/remove-password",
+        data={
+            "file": (BytesIO(encrypted_pdf("known-password")), "locked.pdf"),
+            "password": "known-password",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"].endswith("filename=locked-unlocked.pdf")
+    assert response.headers["Cache-Control"] == "no-store"
+    unlocked = PdfReader(BytesIO(response.data))
+    assert not unlocked.is_encrypted
+    assert len(unlocked.pages) == 1
+
+
+def test_password_removal_rejects_wrong_password_and_rate_limits(monkeypatch):
+    failures = {}
+    monkeypatch.setattr("opticonverterbackend.app.PASSWORD_UNLOCK_FAILURES", failures)
+    client = app.test_client()
+
+    for _ in range(5):
+        response = client.post(
+            "/api/remove-password",
+            data={
+                "file": (BytesIO(encrypted_pdf("known-password")), "locked.pdf"),
+                "password": "incorrect",
+            },
+        )
+        assert response.status_code == 422
+        assert response.get_json()["detail"] == "The password is incorrect."
+
+    limited = client.post(
+        "/api/remove-password",
+        data={
+            "file": (BytesIO(encrypted_pdf("known-password")), "locked.pdf"),
+            "password": "known-password",
+        },
+    )
+    assert limited.status_code == 429
+    assert len(failures) == 1
+
+
+def test_password_removal_rejects_unprotected_and_unsupported_documents(monkeypatch):
+    monkeypatch.setattr("opticonverterbackend.app.PASSWORD_UNLOCK_FAILURES", {})
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    unprotected = BytesIO()
+    writer.write(unprotected)
+
+    response = app.test_client().post(
+        "/api/remove-password",
+        data={
+            "file": (BytesIO(unprotected.getvalue()), "plain.pdf"),
+            "password": "not-needed",
+        },
+    )
+    assert response.status_code == 422
+    assert response.get_json()["detail"] == "This PDF is not password-protected."
+
+    response = app.test_client().post(
+        "/api/remove-password",
+        data={
+            "file": (BytesIO(b"legacy document"), "legacy.doc"),
+            "password": "known-password",
+        },
+    )
+    assert response.status_code == 422
+    assert response.get_json()["detail"] == "Supported files are PDF, DOCX, PPTX, and XLSX."
+
+
+def test_password_removal_unlocks_office_document_with_current_password(monkeypatch):
+    from opticonverterbackend.converters import document_security
+
+    received = {}
+
+    class FakeOfficeFile:
+        def __init__(self, _source):
+            pass
+
+        def is_encrypted(self):
+            return True
+
+        def load_key(self, password, verify_password):
+            received["password"] = password
+            received["verify_password"] = verify_password
+
+        def decrypt(self, output, verify_integrity):
+            received["verify_integrity"] = verify_integrity
+            output.write(b"unlocked document")
+
+    monkeypatch.setattr(document_security.msoffcrypto, "OfficeFile", FakeOfficeFile)
+    response = app.test_client().post(
+        "/api/remove-password",
+        data={
+            "file": (BytesIO(b"encrypted document"), "locked.docx"),
+            "password": "known-password",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.data == b"unlocked document"
+    assert response.headers["Content-Disposition"].endswith("filename=locked-unlocked.docx")
+    assert received == {
+        "password": "known-password",
+        "verify_password": True,
+        "verify_integrity": True,
+    }
 
 
 def test_document_router_rejects_unavailable_format_pairs(tmp_path):

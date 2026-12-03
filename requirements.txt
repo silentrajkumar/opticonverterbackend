@@ -7,3 +7,4 @@ Pillow>=11.0,<13.0
 pillow-heif>=0.18
 PyMuPDF==1.26.7
 pdf2docx==0.5.13
+msoffcrypto-tool==6.1.0
