@@ -48,6 +48,7 @@ from .converters.document_security import (
     MAX_PASSWORD_LENGTH,
     PasswordRemovalError,
     SUPPORTED_EXTENSIONS as PASSWORD_REMOVAL_EXTENSIONS,
+    is_password_protected,
     remove_open_password,
 )
 
@@ -612,6 +613,34 @@ def ai_mode_convert():
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
         return fail(str(exc), 422)
+
+
+@app.post("/api/analyze-password")
+def analyze_document_password():
+    directory = None
+    try:
+        uploaded = request.files.get("file")
+        if not uploaded or not uploaded.filename:
+            raise ValueError("Upload a document to check for password protection.")
+        filename = Path(uploaded.filename.replace("\\", "/")).name
+        extension = Path(filename).suffix.lower()
+        if extension not in PASSWORD_REMOVAL_EXTENSIONS:
+            raise ValueError("Supported files are PDF, DOCX, PPTX, and XLSX.")
+
+        directory = tempfile.mkdtemp(prefix="opticonverter-password-check-")
+        source = Path(directory) / f"source{extension}"
+        uploaded.save(source)
+        if source.stat().st_size == 0:
+            raise ValueError("The uploaded file is empty.")
+
+        response = jsonify(password_protected=is_password_protected(source, extension))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except (ValueError, RuntimeError, OSError, PdfReadError) as exc:
+        return fail(str(exc), 422)
+    finally:
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 @app.post("/api/remove-password")

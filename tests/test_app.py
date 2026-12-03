@@ -1,4 +1,5 @@
 from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 from pypdf import PdfReader, PdfWriter
@@ -189,6 +190,69 @@ def encrypted_pdf(password):
     output = BytesIO()
     writer.write(output)
     return output.getvalue()
+
+
+def office_package(extension):
+    main_parts = {
+        ".docx": "word/document.xml",
+        ".pptx": "ppt/presentation.xml",
+        ".xlsx": "xl/workbook.xml",
+    }
+    output = BytesIO()
+    with ZipFile(output, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr(main_parts[extension], "<document/>")
+    return output.getvalue()
+
+
+def test_password_analysis_detects_protected_and_unprotected_pdfs():
+    client = app.test_client()
+    protected = client.post(
+        "/api/analyze-password",
+        data={"file": (BytesIO(encrypted_pdf("known-password")), "locked.pdf")},
+    )
+    assert protected.status_code == 200
+    assert protected.get_json() == {"password_protected": True}
+    assert protected.headers["Cache-Control"] == "no-store"
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    unprotected = BytesIO()
+    writer.write(unprotected)
+    response = client.post(
+        "/api/analyze-password",
+        data={"file": (BytesIO(unprotected.getvalue()), "plain.pdf")},
+    )
+    assert response.status_code == 200
+    assert response.get_json() == {"password_protected": False}
+
+
+def test_password_analysis_detects_encrypted_office_document(monkeypatch):
+    from opticonverterbackend.converters import document_security
+
+    class FakeOfficeFile:
+        def __init__(self, _source):
+            pass
+
+        def is_encrypted(self):
+            return True
+
+    monkeypatch.setattr(document_security.msoffcrypto, "OfficeFile", FakeOfficeFile)
+    response = app.test_client().post(
+        "/api/analyze-password",
+        data={"file": (BytesIO(b"encrypted office"), "locked.docx")},
+    )
+    assert response.status_code == 200
+    assert response.get_json() == {"password_protected": True}
+
+
+def test_password_analysis_recognizes_unencrypted_office_package():
+    response = app.test_client().post(
+        "/api/analyze-password",
+        data={"file": (BytesIO(office_package(".docx")), "plain.docx")},
+    )
+    assert response.status_code == 200
+    assert response.get_json() == {"password_protected": False}
 
 
 def test_password_removal_unlocks_pdf_with_current_password(monkeypatch):

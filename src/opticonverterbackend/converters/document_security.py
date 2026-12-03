@@ -1,6 +1,7 @@
 """Remove open passwords from supported documents when the current password is known."""
 
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 import msoffcrypto
 from pypdf import PdfReader, PdfWriter
@@ -9,10 +10,52 @@ from pypdf.errors import PdfReadError
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx"}
 MAX_PASSWORD_LENGTH = 1024
+OFFICE_MAIN_PARTS = {
+    ".docx": "word/document.xml",
+    ".pptx": "ppt/presentation.xml",
+    ".xlsx": "xl/workbook.xml",
+}
 
 
 class PasswordRemovalError(ValueError):
     """Raised when a document cannot be unlocked with the supplied password."""
+
+
+def is_password_protected(source, extension):
+    extension = extension.lower()
+    if extension not in SUPPORTED_EXTENSIONS:
+        raise ValueError("Supported files are PDF, DOCX, PPTX, and XLSX.")
+
+    if extension == ".pdf":
+        try:
+            return PdfReader(str(source)).is_encrypted
+        except (PdfReadError, OSError) as exc:
+            raise ValueError("This PDF could not be analyzed.") from exc
+
+    try:
+        with Path(source).open("rb") as source_file:
+            office_file = msoffcrypto.OfficeFile(source_file)
+            if office_file.is_encrypted():
+                return True
+    except msoffcrypto.exceptions.FileFormatError as exc:
+        if _is_unencrypted_office_package(source, extension):
+            return False
+        raise ValueError("This Office document could not be analyzed.") from exc
+    except (OSError, msoffcrypto.exceptions.ParseError) as exc:
+        raise ValueError("This Office document could not be analyzed.") from exc
+
+    if _is_unencrypted_office_package(source, extension):
+        return False
+    raise ValueError("This Office document could not be analyzed.")
+
+
+def _is_unencrypted_office_package(source, extension):
+    try:
+        with ZipFile(source) as office_package:
+            parts = set(office_package.namelist())
+    except (BadZipFile, OSError):
+        return False
+    return "[Content_Types].xml" in parts and OFFICE_MAIN_PARTS[extension] in parts
 
 
 def remove_open_password(source, output, extension, password):
