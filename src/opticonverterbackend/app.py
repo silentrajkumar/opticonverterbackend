@@ -96,7 +96,7 @@ def fail(message, status=400):
 
 def ai_chat_supported_targets(input_extension):
     if input_extension == ".pdf":
-        targets = {".jpg", ".png", ".docx", ".pdf"}
+        targets = {".jpg", ".png", ".docx"}
     elif input_extension in IMAGE_INPUTS:
         targets = (IMAGE_OUTPUTS - {".jpeg"}) | {".pdf"}
     elif input_extension in OFFICE_INPUTS:

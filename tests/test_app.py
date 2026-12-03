@@ -109,6 +109,19 @@ def test_ai_chat_asks_for_a_file_and_keeps_requested_format():
     assert follow_up.get_json()["format"] == ".docx"
 
 
+def test_ai_chat_suggests_only_distinct_supported_pdf_outputs():
+    response = app.test_client().post(
+        "/ai/chat",
+        json={"message": "Convert this PDF", "filename": "report.pdf"},
+    )
+
+    assert response.status_code == 200
+    result = response.get_json()
+    assert result["action"] == "choose_format"
+    assert set(result["options"]) == {".docx", ".jpg", ".png", ".compress"}
+    assert ".pdf" not in result["options"]
+
+
 def test_ai_chat_maps_jpeg_request_to_frontend_supported_jpg_output():
     response = app.test_client().post(
         "/ai/chat",
