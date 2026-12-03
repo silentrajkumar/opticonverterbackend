@@ -66,6 +66,86 @@ def test_health_endpoint():
     assert response.get_json() == {"status": "ok"}
 
 
+@pytest.mark.parametrize(
+    ("message", "filename", "expected_format"),
+    [
+        ("Please convert this PDF to Word", "report.pdf", ".docx"),
+        ("Save this as a PNG image", "photo.jpg", ".png"),
+        ("Make this file smaller", "clip.mp4", ".compress"),
+    ],
+)
+def test_ai_chat_resolves_supported_conversion_requests(message, filename, expected_format):
+    response = app.test_client().post(
+        "/ai/chat",
+        json={"message": message, "filename": filename},
+    )
+
+    assert response.status_code == 200
+    result = response.get_json()
+    assert result["action"] == "convert"
+    assert result["format"] == expected_format
+    assert result["compress"] is (expected_format == ".compress")
+
+
+def test_ai_chat_asks_for_a_file_and_keeps_requested_format():
+    client = app.test_client()
+    response = client.post(
+        "/ai/chat",
+        json={"message": "Convert it to Word"},
+    )
+    follow_up = client.post(
+        "/ai/chat",
+        json={
+            "message": "Go ahead",
+            "filename": "report.pdf",
+            "previous_format": response.get_json()["format"],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["action"] == "needs_file"
+    assert response.get_json()["format"] == ".docx"
+    assert follow_up.get_json()["action"] == "convert"
+    assert follow_up.get_json()["format"] == ".docx"
+
+
+def test_ai_chat_maps_jpeg_request_to_frontend_supported_jpg_output():
+    response = app.test_client().post(
+        "/ai/chat",
+        json={"message": "Convert this to JPEG", "filename": "photo.png"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["format"] == ".jpg"
+
+
+def test_ai_chat_offers_supported_outputs_for_unsupported_pair():
+    response = app.test_client().post(
+        "/ai/chat",
+        json={"message": "Convert this image to Word", "filename": "photo.png"},
+    )
+
+    assert response.status_code == 200
+    result = response.get_json()
+    assert result["action"] == "choose_format"
+    assert result["format"] is None
+    assert ".jpg" in result["options"]
+    assert ".pdf" in result["options"]
+
+
+def test_ai_chat_rejects_empty_or_oversized_messages():
+    client = app.test_client()
+
+    empty_response = client.post("/ai/chat", json={"message": " "})
+    oversized_response = client.post(
+        "/ai/chat",
+        json={"message": "x" * 2001},
+    )
+
+    assert empty_response.status_code == 400
+    assert oversized_response.status_code == 413
+
+
 def test_formats_endpoint_describes_supported_operations():
     response = app.test_client().get("/formats")
 

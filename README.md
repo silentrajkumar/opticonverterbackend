@@ -107,6 +107,7 @@ python -m ruff format --check .
 
 - `GET /health` returns `{ "status": "ok" }`.
 - `GET /formats` returns supported conversion formats.
+- `POST /ai/chat` accepts a JSON `message`, optional `filename`, and optional `previous_format`. It interprets a request against supported conversion pairs and returns a conversion suggestion; it does not call an external AI provider or receive uploaded file contents.
 - `POST /convert?format=<extension>` accepts one multipart `file` and supports the same dropdown-selected single-file conversions as AI mode.
 - `POST /ai-convert?format=<extension>` accepts one multipart `file` and converts it to the selected dropdown format. Optional query parameters are `quality`, `compression`, and `compress=any`. It supports image, PDF, Office, text, media, and archive conversion pairs implemented by the service.
 - `POST /api/ocr` accepts one multipart image `file` and returns recognized English text as JSON. Images are limited to 10 MB and 40 megapixels.

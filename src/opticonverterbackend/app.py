@@ -57,6 +57,7 @@ MAX_BATCH_FILES = 20
 MAX_OCR_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_OCR_PIXELS = 40_000_000
 MAX_FEEDBACK_LENGTH = 5_000
+MAX_AI_CHAT_MESSAGE_LENGTH = 2_000
 PASSWORD_UNLOCK_FAILURE_LIMIT = 5
 PASSWORD_UNLOCK_FAILURE_WINDOW_SECONDS = 3600
 FEEDBACK_TOPICS = {
@@ -91,6 +92,174 @@ def add_cors_headers(response):
 
 def fail(message, status=400):
     return jsonify(detail=message), status
+
+
+def ai_chat_supported_targets(input_extension):
+    if input_extension == ".pdf":
+        targets = {".jpg", ".png", ".docx", ".pdf"}
+    elif input_extension in IMAGE_INPUTS:
+        targets = (IMAGE_OUTPUTS - {".jpeg"}) | {".pdf"}
+    elif input_extension in OFFICE_INPUTS:
+        targets = OFFICE_CONVERSIONS.get(input_extension, set())
+    elif input_extension in {".txt", ".md"}:
+        targets = {".pdf"}
+    elif input_extension in VIDEO_INPUTS:
+        targets = VIDEO_OUTPUTS | {".mp3", ".gif"}
+    elif input_extension in AUDIO_INPUTS:
+        targets = AUDIO_OUTPUTS
+    elif input_extension in ARCHIVE_INPUTS:
+        targets = ARCHIVE_OUTPUTS
+    else:
+        return set()
+
+    compressible = {
+        ".pdf",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".mp3",
+        ".aac",
+        ".m4a",
+        ".flac",
+        ".ogg",
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".zip",
+        ".tar",
+        ".tar.gz",
+        ".tgz",
+    }
+    if input_extension in compressible:
+        targets = set(targets) | {".compress"}
+    return set(targets)
+
+
+def ai_chat_requested_target(message):
+    normalized = message.lower()
+    if re.search(r"\b(compress|compression|smaller|shrink|reduce\s+(?:the\s+)?size)\b", normalized):
+        return ".compress"
+
+    aliases = {
+        ".tar.gz": ("tar.gz", "tgz", "gzip tar"),
+        ".docx": ("docx", "word", "word document"),
+        ".xlsx": ("xlsx", "excel", "spreadsheet"),
+        ".jpg": ("jpg", "jpeg"),
+        ".png": ("png",),
+        ".webp": ("webp",),
+        ".pdf": ("pdf",),
+        ".pptx": ("pptx", "powerpoint", "presentation"),
+        ".xls": ("xls",),
+        ".csv": ("csv",),
+        ".mp3": ("mp3",),
+        ".m4a": ("m4a",),
+        ".wav": ("wav",),
+        ".aac": ("aac",),
+        ".flac": ("flac",),
+        ".ogg": ("ogg", "opus"),
+        ".mp4": ("mp4",),
+        ".mov": ("mov", "quicktime"),
+        ".mkv": ("mkv",),
+        ".webm": ("webm",),
+        ".gif": ("gif",),
+        ".zip": ("zip",),
+        ".tar": ("tar",),
+    }
+    destination = re.search(
+        r"\b(?:to|into|as)\s+(?:(?:a|an|the)\s+)?([^,.!?;]+)",
+        normalized,
+    )
+    if not destination:
+        return None
+
+    requested = destination.group(1).strip().lstrip(".")
+    for extension, names in sorted(
+        aliases.items(), key=lambda item: max(map(len, item[1])), reverse=True
+    ):
+        if any(
+            re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", requested) for name in names
+        ):
+            return extension
+    return None
+
+
+def resolve_ai_chat(message, filename="", previous_format=""):
+    target = ai_chat_requested_target(message)
+    if target is None and previous_format in {".compress"} | set(
+        IMAGE_OUTPUTS
+    ) | OFFICE_OUTPUTS | VIDEO_OUTPUTS | AUDIO_OUTPUTS | ARCHIVE_OUTPUTS | {
+        ".pdf",
+        ".docx",
+        ".gif",
+    }:
+        target = previous_format
+
+    if not filename:
+        if target:
+            target_name = "a smaller file" if target == ".compress" else target.lstrip(".").upper()
+            return {
+                "action": "needs_file",
+                "format": target,
+                "compress": target == ".compress",
+                "message": f"Got it. Attach the file you want converted to {target_name}.",
+                "options": [],
+            }
+        return {
+            "action": "needs_file",
+            "format": None,
+            "compress": False,
+            "message": "Attach a file and tell me what format you want, for example “convert this PDF to Word.”",
+            "options": [],
+        }
+
+    filename = Path(filename.replace("\\", "/")).name
+    lower_name = filename.lower()
+    input_extension = ".tar.gz" if lower_name.endswith(".tar.gz") else Path(lower_name).suffix
+    supported_targets = ai_chat_supported_targets(input_extension)
+    if not supported_targets:
+        return {
+            "action": "unsupported_file",
+            "format": None,
+            "compress": False,
+            "message": "I can only help convert file types supported by OptiConverter. Try a supported document, image, audio, video, or archive file.",
+            "options": [],
+        }
+
+    if target is None or target not in supported_targets:
+        options = sorted(supported_targets - {".compress"})
+        if ".compress" in supported_targets:
+            options.append(".compress")
+        option_names = [
+            "a smaller file" if option == ".compress" else option.lstrip(".").upper()
+            for option in options
+        ]
+        message_text = (
+            f"I can convert {filename} to {', '.join(option_names[:-1])} or {option_names[-1]}. Which output do you want?"
+            if target is None and option_names
+            else f"{input_extension.lstrip('.').upper()} to {target.lstrip('.').upper()} is not supported. Choose one of: {', '.join(option_names)}."
+        )
+        return {
+            "action": "choose_format",
+            "format": None,
+            "compress": False,
+            "message": message_text,
+            "options": options,
+        }
+
+    target_name = "a smaller file" if target == ".compress" else target.lstrip(".").upper()
+    return {
+        "action": "convert",
+        "input_extension": input_extension,
+        "format": target,
+        "compress": target == ".compress",
+        "message": f"I’ll convert {filename} to {target_name}. Review the conversion settings, then choose Convert when you’re ready.",
+        "options": [],
+    }
 
 
 def feedback_rate_limited(client_ip):
@@ -242,6 +411,29 @@ def send_result(directory, output, download_name):
 @app.get("/health")
 def health():
     return jsonify(status="ok")
+
+
+@app.post("/ai/chat")
+def ai_chat():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return fail("Send a JSON object with a message.", 400)
+
+    message = payload.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return fail("Enter what you want to do with your file.", 400)
+    message = message.strip()
+    if len(message) > MAX_AI_CHAT_MESSAGE_LENGTH:
+        return fail(f"Messages must be {MAX_AI_CHAT_MESSAGE_LENGTH} characters or fewer.", 413)
+
+    filename = payload.get("filename", "")
+    if not isinstance(filename, str) or len(filename) > 255:
+        return fail("File name must be 255 characters or fewer.", 400)
+    previous_format = payload.get("previous_format", "")
+    if not isinstance(previous_format, str) or len(previous_format) > 20:
+        return fail("The previous output format is invalid.", 400)
+
+    return jsonify(resolve_ai_chat(message, filename, previous_format))
 
 
 @app.get("/formats")
