@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -6,6 +7,9 @@ import smtplib
 import ssl
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from email.message import EmailMessage
 from pathlib import Path
@@ -80,6 +84,57 @@ allowed_origins = {
 }
 
 
+def verify_turnstile(action):
+    token = request.headers.get("cf-turnstile-response", "")
+    secret = os.environ.get("TURNSTILE_SECRET", "")
+    expected_hostnames = {
+        hostname.strip()
+        for hostname in os.environ.get("TURNSTILE_HOSTNAMES", "").split(",")
+        if hostname.strip()
+    }
+    if not token or len(token) > 2048 or not secret or not expected_hostnames:
+        return False
+
+    payload = urllib.parse.urlencode({
+        "secret": secret,
+        "response": token,
+        "remoteip": request.remote_addr or "",
+    }).encode()
+    siteverify_request = urllib.request.Request(
+        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        data=payload,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(siteverify_request, timeout=10) as response:
+            result = json.loads(response.read())
+    except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError):
+        return False
+    return isinstance(result, dict) and (
+        result.get("success") is True
+        and result.get("action") == action
+        and result.get("hostname") in expected_hostnames
+    )
+
+
+@app.before_request
+def require_turnstile_for_submissions():
+    if request.method != "POST":
+        return None
+    if request.path == "/api/feedback":
+        action = "feedback"
+    elif request.path == "/ai/chat" or request.path.startswith((
+        "/convert", "/ai-convert", "/ai/convert", "/api/", "/pdf/"
+    )):
+        action = "convert"
+    else:
+        return None
+    if not verify_turnstile(action):
+        return jsonify(detail="Bot verification failed. Please try again."), 403
+    return None
+
+
 @app.after_request
 def add_cors_headers(response):
     if request.endpoint == "formats":
@@ -90,7 +145,7 @@ def add_cors_headers(response):
     if origin in allowed_origins:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+        response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, cf-turnstile-response"
         response.headers["Vary"] = "Origin"
     return response
 
