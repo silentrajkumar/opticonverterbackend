@@ -69,7 +69,8 @@ try {
                     str(Path(source).resolve()),
                     str(Path(output).resolve()),
                     target,
-                ]
+                ],
+                capture_stdout=False,
             )
         finally:
             if script_path:
@@ -139,7 +140,8 @@ def office_convert(source, output, target, directory):
             "--outdir",
             str(output.parent),
             str(source),
-        ]
+        ],
+        capture_stdout=False,
     )
     generated = output.parent / f"{source.stem}{target}"
     if not generated.exists():

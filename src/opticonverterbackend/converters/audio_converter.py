@@ -41,4 +41,4 @@ def audio_convert(source, output, source_ext, target, compression=None):
         bitrate = max(64, round(320 - compression * 2.56)) if compression is not None else 192
         args.extend(["-b:a", f"{bitrate}k"])
     args.append(str(output))
-    run(args)
+    run(args, capture_stdout=False)

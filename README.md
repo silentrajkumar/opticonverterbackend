@@ -7,6 +7,8 @@ Python API for the PDF conversion tools used by OptiConverter.
 - PDF compression with Ghostscript, retaining the original when compression would increase its size.
 - PDF to JPG/PNG conversion, returning all pages in a ZIP archive.
 - PDF to DOCX conversion with editable text, detected native tables, and OCR-positioned text on scanned pages.
+- PDF to XLSX conversion with detected digital tables and OCR extraction for scanned pages.
+- AVIF image conversion and resizing/cropping with fit or exact-dimension crop modes.
 - PDF merge, page-range split, rotation, watermark, and metadata operations.
 - AI mode for dropdown-selected conversion of supported image, PDF, Office, text, audio, video, and archive formats.
 - Deterministic batch conversion of mixed PDF, DOCX, image, text, and Markdown uploads.
@@ -106,15 +108,15 @@ python -m ruff format --check .
 ### API
 
 - `GET /health` returns `{ "status": "ok" }`.
-- `GET /formats` returns supported conversion formats.
+- `GET /formats` returns supported conversion formats and is briefly cacheable. Conversion requests and file responses use `Cache-Control: no-store`.
 - `POST /ai/chat` accepts a JSON `message`, optional `filename`, and optional `previous_format`. It interprets a request against supported conversion pairs and returns a conversion suggestion; it does not call an external AI provider or receive uploaded file contents.
 - `POST /convert?format=<extension>` accepts one multipart `file` for standard single-file conversions.
-- `POST /ai-convert?format=<extension>` accepts one multipart `file` for the supported conversion pairs offered through AI mode chat. Optional query parameters are `quality`, `compression`, and `compress=any`. It supports image, PDF, Office, text, media, and archive conversion pairs implemented by the service.
+- `POST /ai-convert?format=<extension>` accepts one multipart `file` for the supported conversion pairs offered through AI mode chat. Optional query parameters are `quality`, `compression`, and `compress=any`. Image resizing additionally accepts `resize=any`, `width`, `height`, and `resize_mode=fit|crop`. It supports AVIF, PDF-to-Excel (with OCR for scanned pages), image resize/crop, media compression, and other implemented pairs.
 - `POST /api/ocr` accepts one multipart image `file` and returns recognized English text as JSON. Images are limited to 10 MB and 40 megapixels.
 - `POST /api/analyze-password` accepts a multipart PDF, DOCX, PPTX, or XLSX `file` and returns whether open-password protection is present. It does not accept or return a password.
 - `POST /api/remove-password` accepts a multipart `file` and its current `password`. It creates an unprotected copy of PDF, DOCX, PPTX, or XLSX files only; password guessing and removal of independent editing restrictions or rights management are not supported. Removing PDF encryption may remove restrictions attached to that encryption. Failed unlock attempts are limited to five per uploaded file per hour.
 - `POST /api/feedback` accepts a JSON feedback message and emails it to the configured feedback address. It validates message fields and limits each client to five messages per hour.
-- `POST /ai/convert?format=.jpg|.png|.docx|.pdf` accepts up to 20 mixed files in the
+- `POST /ai/convert?format=.jpg|.png|.docx|.pdf` accepts up to 10 mixed files in the
   `files` field and returns one ZIP containing the converted result for each file.
   `/convert/batch` is an alias for this endpoint. Supported inputs are PDF, DOCX,
   PNG/JPG, TXT, and Markdown. This mode is deterministic and does not call an
@@ -125,7 +127,7 @@ python -m ruff format --check .
 - `POST /pdf/watermark` accepts `file` and `text` form fields.
 - `POST /pdf/metadata` accepts `file` and metadata form fields.
 
-Uploads are limited to 50 MB, generated files to 100 MB, and conversions to two minutes. Temporary files are removed after each request. Set `FRONTEND_ORIGIN` to a comma-separated list of exact browser origins for CORS.
+Uploads are limited to 50 MB, generated files to 100 MB, decoded images and OCR page renders to 40 megapixels, captured converter text output to 32 MB, and conversions to two minutes. Temporary files are removed after each request. Set `FRONTEND_ORIGIN` to a comma-separated list of exact browser origins for CORS.
 
 ### Feedback email delivery
 

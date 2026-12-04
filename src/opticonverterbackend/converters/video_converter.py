@@ -51,4 +51,4 @@ def video_convert(source, output, source_ext, target, compression=None, quality=
             ["-c:v", "libx264", "-crf", str(min(35, crf)), "-preset", "medium", "-c:a", "aac"]
         )
     args.append(str(output))
-    run(args)
+    run(args, capture_stdout=False)

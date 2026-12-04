@@ -54,7 +54,7 @@ from .converters.document_security import (
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
-MAX_BATCH_FILES = 20
+MAX_BATCH_FILES = 10
 MAX_OCR_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_OCR_PIXELS = 40_000_000
 MAX_FEEDBACK_LENGTH = 5_000
@@ -82,6 +82,10 @@ allowed_origins = {
 
 @app.after_request
 def add_cors_headers(response):
+    if request.endpoint == "formats":
+        response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=60"
+    else:
+        response.headers["Cache-Control"] = "no-store"
     origin = request.headers.get("Origin")
     if origin in allowed_origins:
         response.headers["Access-Control-Allow-Origin"] = origin
@@ -97,9 +101,9 @@ def fail(message, status=400):
 
 def ai_chat_supported_targets(input_extension):
     if input_extension == ".pdf":
-        targets = {".jpg", ".png", ".docx"}
+        targets = {".jpg", ".png", ".docx", ".xlsx"}
     elif input_extension in IMAGE_INPUTS:
-        targets = (IMAGE_OUTPUTS - {".jpeg"}) | {".pdf"}
+        targets = (IMAGE_OUTPUTS - {".jpeg"}) | {".pdf", ".resize"}
     elif input_extension in OFFICE_INPUTS:
         targets = OFFICE_CONVERSIONS.get(input_extension, set())
     elif input_extension in {".txt", ".md"}:
@@ -119,18 +123,23 @@ def ai_chat_supported_targets(input_extension):
         ".jpeg",
         ".png",
         ".webp",
+        ".avif",
         ".docx",
         ".pptx",
         ".xlsx",
         ".mp3",
         ".aac",
         ".m4a",
+        ".wav",
         ".flac",
         ".ogg",
+        ".opus",
         ".mp4",
         ".mov",
         ".mkv",
         ".webm",
+        ".avi",
+        ".m4v",
         ".zip",
         ".tar",
         ".tar.gz",
@@ -145,9 +154,12 @@ def ai_chat_requested_target(message):
     normalized = message.lower()
     if re.search(r"\b(compress|compression|smaller|shrink|reduce\s+(?:the\s+)?size)\b", normalized):
         return ".compress"
+    if re.search(r"\b(resize|crop|dimensions|resolution)\b", normalized):
+        return ".resize"
 
     aliases = {
         ".tar.gz": ("tar.gz", "tgz", "gzip tar"),
+        ".avif": ("avif",),
         ".docx": ("docx", "word", "word document"),
         ".xlsx": ("xlsx", "excel", "spreadsheet"),
         ".jpg": ("jpg", "jpeg"),
@@ -191,7 +203,7 @@ def ai_chat_requested_target(message):
 
 def resolve_ai_chat(message, filename="", previous_format=""):
     target = ai_chat_requested_target(message)
-    if target is None and previous_format in {".compress"} | set(
+    if target is None and previous_format in {".compress", ".resize"} | set(
         IMAGE_OUTPUTS
     ) | OFFICE_OUTPUTS | VIDEO_OUTPUTS | AUDIO_OUTPUTS | ARCHIVE_OUTPUTS | {
         ".pdf",
@@ -202,7 +214,13 @@ def resolve_ai_chat(message, filename="", previous_format=""):
 
     if not filename:
         if target:
-            target_name = "a smaller file" if target == ".compress" else target.lstrip(".").upper()
+            target_name = (
+                "a smaller file"
+                if target == ".compress"
+                else "a resized image"
+                if target == ".resize"
+                else target.lstrip(".").upper()
+            )
             return {
                 "action": "needs_file",
                 "format": target,
@@ -252,7 +270,13 @@ def resolve_ai_chat(message, filename="", previous_format=""):
             "options": options,
         }
 
-    target_name = "a smaller file" if target == ".compress" else target.lstrip(".").upper()
+    target_name = (
+        "a smaller file"
+        if target == ".compress"
+        else "a resized image"
+        if target == ".resize"
+        else target.lstrip(".").upper()
+    )
     return {
         "action": "convert",
         "input_extension": input_extension,
@@ -483,7 +507,7 @@ def formats():
                 },
                 "pdf": {
                     "input": [".pdf"],
-                    "output": [".jpg", ".jpeg", ".png", ".pdf", ".docx"],
+                    "output": [".jpg", ".jpeg", ".png", ".pdf", ".docx", ".xlsx"],
                     "processing": "Poppler, Ghostscript, PyMuPDF, and Tesseract",
                 },
                 "documents": {
@@ -511,7 +535,7 @@ def formats():
                     "processing": "Python zipfile and tarfile",
                 },
             },
-            "pdf": [".jpg", ".png", ".docx", ".pdf"],
+            "pdf": [".jpg", ".png", ".docx", ".pdf", ".xlsx"],
             "ai": {
                 "endpoint": "/ai-convert",
                 "input": ai_inputs,
@@ -594,6 +618,23 @@ def ai_mode_convert():
         if compression is not None and not 0 <= compression <= 90:
             raise ValueError("Compression must be an integer between 0 and 90 percent.")
         compress = request.args.get("compress", "").lower() == "any"
+        resize = None
+        if request.args.get("resize", "").lower() == "any":
+            width_value = request.args.get("width", "1200")
+            height_value = request.args.get("height", "1200")
+            resize_mode = request.args.get("resize_mode", "fit").lower()
+            if not width_value.isdigit() or not height_value.isdigit():
+                raise ValueError("Image width and height must be whole numbers.")
+            width, height = int(width_value), int(height_value)
+            if not 1 <= width <= 8192 or not 1 <= height <= 8192 or width * height > 40_000_000:
+                raise ValueError(
+                    "Image dimensions must be at most 8192 pixels per side and 40 megapixels total."
+                )
+            if resize_mode not in {"fit", "crop"}:
+                raise ValueError("Resize mode must be fit or crop.")
+            if input_ext not in IMAGE_INPUTS:
+                raise ValueError("Image resizing is only available for supported image files.")
+            resize = (width, height, resize_mode)
 
         directory = tempfile.mkdtemp(prefix="opticonverter-ai-")
         source = Path(directory) / f"source{input_ext}"
@@ -606,7 +647,9 @@ def ai_mode_convert():
             f"{stem}-compressed" if compress or (input_ext == ".pdf" and target == ".pdf") else stem
         )
         output = Path(directory) / f"{safe_stem(prefix, 'converted')}{output_ext}"
-        convert_file(source, output, input_name, target, int(quality), compression, compress)
+        convert_file(
+            source, output, input_name, target, int(quality), compression, compress, resize
+        )
         checked_output(output)
         return send_result(directory, output, output.name)
     except (ValueError, RuntimeError, OSError, ConversionFailure) as exc:
@@ -766,6 +809,8 @@ def merge():
         ]
         if len(files) < 2:
             raise ValueError("Upload at least two PDF files in the files field.")
+        if len(files) > MAX_BATCH_FILES:
+            raise ValueError(f"Upload no more than {MAX_BATCH_FILES} PDF files at once.")
         sources = []
         for index, uploaded in enumerate(files, 1):
             if not uploaded.filename.lower().endswith(".pdf"):

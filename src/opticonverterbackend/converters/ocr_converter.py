@@ -21,7 +21,7 @@ def image_ocr(source, work_directory, max_pixels=40_000_000):
             "The uploaded image is invalid or could not be prepared for OCR."
         ) from exc
 
-    result = run([tool("tesseract"), str(normalized), "stdout"])
+    result = run([tool("tesseract"), str(normalized), "stdout"], capture_stdout=True)
     text = result.stdout.decode(errors="replace").strip()
     if not text:
         raise ConversionFailure("OCR did not recognize readable text in this image.")

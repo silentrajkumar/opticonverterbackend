@@ -1,6 +1,10 @@
 from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
+import fitz
+from PIL import Image, ImageDraw
 import pytest
 from pypdf import PdfReader, PdfWriter
 
@@ -47,8 +51,16 @@ def test_ogg_audio_conversion_uses_vorbis_quality_mode(monkeypatch):
     commands = []
     monkeypatch.setattr(audio_converter, "tool", lambda name: name)
     monkeypatch.setattr(video_converter, "tool", lambda name: name)
-    monkeypatch.setattr(audio_converter, "run", commands.append)
-    monkeypatch.setattr(video_converter, "run", commands.append)
+    monkeypatch.setattr(
+        audio_converter,
+        "run",
+        lambda command, **_kwargs: commands.append(command),
+    )
+    monkeypatch.setattr(
+        video_converter,
+        "run",
+        lambda command, **_kwargs: commands.append(command),
+    )
 
     audio_converter.audio_convert("input.wav", "output.ogg", ".wav", ".ogg", 30)
     video_converter.video_convert("input.mp4", "output.ogg", ".mp4", ".ogg", 30)
@@ -65,6 +77,27 @@ def test_health_endpoint():
 
     assert response.status_code == 200
     assert response.get_json() == {"status": "ok"}
+
+
+def test_formats_cache_briefly_but_conversion_downloads_are_not_cached(monkeypatch):
+    import opticonverterbackend.app as app_module
+
+    client = app.test_client()
+    formats = client.get("/formats")
+    assert formats.headers["Cache-Control"] == "public, max-age=300, stale-while-revalidate=60"
+
+    monkeypatch.setattr(
+        app_module,
+        "convert_file",
+        lambda _source, output, *_args, **_kwargs: Path(output).write_bytes(b"converted"),
+    )
+    converted = client.post(
+        "/convert?format=.png",
+        data={"file": (BytesIO(b"input"), "sample.png")},
+    )
+    assert converted.status_code == 200
+    assert converted.headers["Cache-Control"] == "no-store"
+    converted.close()
 
 
 @pytest.mark.parametrize(
@@ -86,6 +119,206 @@ def test_ai_chat_resolves_supported_conversion_requests(message, filename, expec
     assert result["action"] == "convert"
     assert result["format"] == expected_format
     assert result["compress"] is (expected_format == ".compress")
+
+
+@pytest.mark.parametrize(
+    ("message", "filename", "expected_format"),
+    [
+        ("Resize this photo", "photo.avif", ".resize"),
+        ("Convert this image to AVIF", "photo.png", ".avif"),
+        ("Convert this PDF to Excel", "report.pdf", ".xlsx"),
+        ("Make this WAV smaller", "audio.wav", ".compress"),
+        ("Make this AVI smaller", "video.avi", ".compress"),
+        ("Make this OPUS smaller", "audio.opus", ".compress"),
+    ],
+)
+def test_ai_chat_resolves_new_conversion_requests(message, filename, expected_format):
+    response = app.test_client().post(
+        "/ai/chat",
+        json={"message": message, "filename": filename},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["format"] == expected_format
+
+
+def test_avif_output_and_image_resizing():
+    client = app.test_client()
+    image = BytesIO()
+    Image.new("RGB", (200, 100), "navy").save(image, format="PNG")
+
+    avif = client.post(
+        "/convert?format=.avif",
+        data={"file": (BytesIO(image.getvalue()), "photo.png")},
+    )
+    assert avif.status_code == 200
+    with Image.open(BytesIO(avif.data)) as converted:
+        assert converted.format == "AVIF"
+        assert converted.size == (200, 100)
+
+    avif_input = BytesIO()
+    Image.new("RGB", (200, 100), "navy").save(avif_input, format="AVIF")
+    png = client.post(
+        "/convert?format=.png",
+        data={"file": (BytesIO(avif_input.getvalue()), "photo.avif")},
+    )
+    assert png.status_code == 200
+    with Image.open(BytesIO(png.data)) as converted:
+        assert converted.format == "PNG"
+
+    resized = client.post(
+        "/convert?format=.png&resize=any&width=80&height=60&resize_mode=crop",
+        data={"file": (BytesIO(image.getvalue()), "photo.png")},
+    )
+    assert resized.status_code == 200
+    with Image.open(BytesIO(resized.data)) as converted:
+        assert converted.size == (80, 60)
+
+    invalid = client.post(
+        "/convert?format=.png&resize=any&width=8192&height=8192",
+        data={"file": (BytesIO(image.getvalue()), "photo.png")},
+    )
+    assert invalid.status_code == 422
+    assert "40 megapixels" in invalid.get_json()["detail"]
+
+
+def test_image_conversion_rejects_large_dimensions_before_decoding(tmp_path, monkeypatch):
+    from opticonverterbackend.converters import image_converter
+    from opticonverterbackend.converters.common import ConversionFailure
+
+    source = tmp_path / "large.png"
+    output = tmp_path / "output.jpg"
+    Image.new("RGB", (4, 2), "navy").save(source)
+    monkeypatch.setattr(image_converter, "MAX_IMAGE_PIXELS", 7)
+    monkeypatch.setattr(
+        image_converter.ImageOps,
+        "exif_transpose",
+        lambda _image: pytest.fail("The oversized image should be rejected before decoding."),
+    )
+
+    with pytest.raises(ConversionFailure, match="40 megapixels"):
+        image_converter.image_convert(source, output, ".jpg", 85)
+
+
+def test_pdf_to_excel_extracts_digital_text():
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 72), "Quarterly revenue")
+    response = app.test_client().post(
+        "/convert?format=.xlsx",
+        data={"file": (BytesIO(document.tobytes()), "report.pdf")},
+    )
+    document.close()
+
+    assert response.status_code == 200
+    with ZipFile(BytesIO(response.data)) as workbook:
+        worksheet_xml = workbook.read("xl/worksheets/sheet1.xml")
+        assert b"Quarterly revenue" in worksheet_xml
+
+
+def test_pdf_to_excel_extracts_detected_tables_into_columns():
+    document = fitz.open()
+    page = document.new_page()
+    xs = [50, 180, 300]
+    ys = [50, 90, 130]
+    for x in xs:
+        page.draw_line((x, ys[0]), (x, ys[-1]))
+    for y in ys:
+        page.draw_line((xs[0], y), (xs[-1], y))
+    page.insert_text((60, 75), "Name")
+    page.insert_text((190, 75), "Score")
+    page.insert_text((60, 115), "Ada")
+    page.insert_text((190, 115), "95")
+    response = app.test_client().post(
+        "/convert?format=.xlsx",
+        data={"file": (BytesIO(document.tobytes()), "table.pdf")},
+    )
+    document.close()
+
+    assert response.status_code == 200
+    with ZipFile(BytesIO(response.data)) as workbook:
+        worksheet_xml = workbook.read("xl/worksheets/sheet1.xml")
+        assert b"Name" in worksheet_xml
+        assert b"Score" in worksheet_xml
+        assert b'r="C1"' in worksheet_xml
+
+
+def test_pdf_to_excel_uses_ocr_for_scanned_pages(monkeypatch):
+    from opticonverterbackend.converters import pdf_converter
+
+    image = Image.new("RGB", (400, 200), "white")
+    ImageDraw.Draw(image).text((20, 20), "Name       Score", fill="black")
+    image_bytes = BytesIO()
+    image.save(image_bytes, format="PNG")
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(page.rect, stream=image_bytes.getvalue())
+
+    tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t10\t10\t40\t12\t90\tName\n"
+        "5\t1\t1\t1\t1\t2\t140\t10\t48\t12\t90\tScore\n"
+    )
+    monkeypatch.setattr(pdf_converter, "tool", lambda name: name)
+    monkeypatch.setattr(
+        pdf_converter,
+        "run",
+        lambda command, **_kwargs: SimpleNamespace(stdout=tsv.encode()),
+    )
+
+    response = app.test_client().post(
+        "/ai-convert?format=.xlsx",
+        data={"file": (BytesIO(document.tobytes()), "scanned.pdf")},
+    )
+    document.close()
+
+    assert response.status_code == 200
+    with ZipFile(BytesIO(response.data)) as workbook:
+        worksheet_xml = workbook.read("xl/worksheets/sheet1.xml")
+        assert b"Name" in worksheet_xml
+        assert b"Score" in worksheet_xml
+
+
+def test_scanned_pdf_page_raster_size_is_bounded():
+    from opticonverterbackend.converters.common import ConversionFailure
+    from opticonverterbackend.converters.pdf_converter import _check_page_raster_size
+
+    page = SimpleNamespace(rect=SimpleNamespace(width=10_000, height=10_000))
+
+    with pytest.raises(ConversionFailure, match="40 megapixels"):
+        _check_page_raster_size(page, 180)
+
+
+def test_audio_compression_can_convert_wav_to_mp3(monkeypatch):
+    from opticonverterbackend.converters import router
+
+    def fake_audio_convert(source, output, source_ext, target, compression):
+        Path(output).write_bytes(b"compressed audio")
+
+    monkeypatch.setattr(router, "audio_convert", fake_audio_convert)
+    response = app.test_client().post(
+        "/convert?format=.mp3&compress=any&compression=50",
+        data={"file": (BytesIO(b"fake wav input"), "audio.wav")},
+    )
+
+    assert response.status_code == 200
+    assert response.data == b"compressed audio"
+
+
+def test_batch_and_pdf_merge_endpoints_enforce_ten_file_limit():
+    files = [(BytesIO(b"unused"), f"file-{index}.pdf") for index in range(11)]
+    client = app.test_client()
+
+    batch = client.post("/ai/convert?format=.pdf", data={"files": files})
+    merge = client.post(
+        "/pdf/merge",
+        data={"files": [(BytesIO(b"unused"), f"file-{index}.pdf") for index in range(11)]},
+    )
+
+    assert batch.status_code == 422
+    assert "no more than 10" in batch.get_json()["detail"]
+    assert merge.status_code == 422
+    assert "no more than 10" in merge.get_json()["detail"]
 
 
 def test_ai_chat_asks_for_a_file_and_keeps_requested_format():
@@ -119,7 +352,7 @@ def test_ai_chat_suggests_only_distinct_supported_pdf_outputs():
     assert response.status_code == 200
     result = response.get_json()
     assert result["action"] == "choose_format"
-    assert set(result["options"]) == {".docx", ".jpg", ".png", ".compress"}
+    assert set(result["options"]) == {".docx", ".jpg", ".png", ".xlsx", ".compress"}
     assert ".pdf" not in result["options"]
 
 
@@ -177,6 +410,9 @@ def test_formats_endpoint_describes_supported_operations():
         ".csv": [".pdf", ".xls", ".xlsx"],
     }
     assert ".md" in formats["conversions"]["documents"]["input"]
+    assert ".avif" in formats["conversions"]["images"]["input"]
+    assert ".avif" in formats["conversions"]["images"]["output"]
+    assert ".xlsx" in formats["conversions"]["pdf"]["output"]
     assert formats["password_removal"] == {
         "input": [".docx", ".pdf", ".pptx", ".xlsx"],
         "requires_existing_password": True,

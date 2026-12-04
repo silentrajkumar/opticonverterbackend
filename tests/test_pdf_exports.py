@@ -39,7 +39,7 @@ def test_pdf_page_images_are_valid_files_inside_zip(
     output = tmp_path / "pages.zip"
     source.write_bytes(b"test PDF placeholder")
 
-    def fake_render(arguments):
+    def fake_render(arguments, **_kwargs):
         prefix = Path(arguments[-1])
         rendered = prefix.with_name(f"{prefix.name}-1{extension}")
         Image.new("RGB", (32, 24), "white").save(rendered, format=image_format)

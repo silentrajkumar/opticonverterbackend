@@ -1,13 +1,15 @@
 """PDF conversion, compression, page rendering, and editable Word export."""
 
 import json
+import math
 import shutil
 import zipfile
 from pathlib import Path
 
+import xlsxwriter
 from pypdf import PdfReader, PdfWriter
 
-from .common import ConversionFailure, run, tool
+from .common import MAX_IMAGE_PIXELS, ConversionFailure, run, tool
 
 
 def pdf_merge(sources, output):
@@ -55,7 +57,7 @@ def pdf_pages(source, output, target, output_stem=None):
     extension = "jpg" if target in {".jpg", ".jpeg"} else "png"
     args = [tool("pdftoppm"), "-r", "150", "-jpeg" if extension == "jpg" else "-png"]
     args.extend([str(source), str(prefix)])
-    run(args)
+    run(args, capture_stdout=False)
     pages = sorted(
         output.parent.glob(f"page-*.{extension}"), key=lambda path: int(path.stem.split("-")[-1])
     )
@@ -79,7 +81,8 @@ def pdf_compress(source, output):
             "-dBATCH",
             f"-sOutputFile={compressed}",
             str(source),
-        ]
+        ],
+        capture_stdout=False,
     )
     shutil.copyfile(
         compressed if compressed.stat().st_size < source.stat().st_size else source, output
@@ -98,6 +101,7 @@ def pdf_to_editable_docx(source, output, directory):
         for index, page in enumerate(pdf):
             if page.get_text().strip():
                 continue
+            _check_page_raster_size(page, 180)
             prefix = Path(directory) / f"ocr-page-{index + 1}"
             run(
                 [
@@ -111,11 +115,15 @@ def pdf_to_editable_docx(source, output, directory):
                     "-png",
                     str(source),
                     str(prefix),
-                ]
+                ],
+                capture_stdout=False,
             )
             rendered = next(Path(directory).glob(f"ocr-page-{index + 1}-*.png"), None)
             if rendered:
-                result = run([tool("tesseract"), str(rendered), "stdout", "tsv"])
+                result = run(
+                    [tool("tesseract"), str(rendered), "stdout", "tsv"],
+                    capture_stdout=True,
+                )
                 ocr_layout_pages[index] = result.stdout.decode(errors="replace")
                 ocr_pages[index] = ocr_tsv_to_text(ocr_layout_pages[index])
     finally:
@@ -129,6 +137,112 @@ def pdf_to_editable_docx(source, output, directory):
         convert(source, output, str(ocr_path), str(ocr_layout_path))
     else:
         convert(source, output)
+
+
+def pdf_to_excel(source, output, directory):
+    import fitz
+
+    pdf = fitz.open(source)
+    if not pdf.page_count:
+        pdf.close()
+        raise ConversionFailure("This PDF contains no pages to export.")
+    workbook = xlsxwriter.Workbook(
+        str(output),
+        {"constant_memory": True, "strings_to_urls": False},
+    )
+    extracted_rows = 0
+    try:
+        for page_index, page in enumerate(pdf, 1):
+            worksheet = workbook.add_worksheet(f"Page {page_index}")
+            row_index = 0
+            tables = page.find_tables().tables
+            for table in tables:
+                for cells in table.extract():
+                    worksheet.write_row(row_index, 0, [cell or "" for cell in cells])
+                    row_index += 1
+                    extracted_rows += 1
+                row_index += 1
+
+            if row_index:
+                continue
+            page_text = page.get_text("text", sort=True).strip()
+            if page_text:
+                for line in page_text.splitlines():
+                    if line.strip():
+                        worksheet.write(row_index, 0, line.strip())
+                        row_index += 1
+                        extracted_rows += 1
+                continue
+
+            _check_page_raster_size(page, 144)
+            rendered = Path(directory) / f"ocr-page-{page_index}.png"
+            page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False).save(rendered)
+            result = run(
+                [tool("tesseract"), str(rendered), "stdout", "tsv"],
+                capture_stdout=True,
+            )
+            for cells in _ocr_tsv_rows(result.stdout.decode(errors="replace")):
+                worksheet.write_row(row_index, 0, cells)
+                row_index += 1
+                extracted_rows += 1
+    finally:
+        pdf.close()
+        workbook.close()
+
+    if not extracted_rows:
+        Path(output).unlink(missing_ok=True)
+        raise ConversionFailure("No readable text or tables were found in this PDF.")
+
+
+def _ocr_tsv_rows(tsv):
+    import csv
+    from collections import defaultdict
+    from io import StringIO
+
+    lines = defaultdict(list)
+    for word in csv.DictReader(StringIO(tsv), delimiter="\t"):
+        if word.get("level") != "5" or not word.get("text", "").strip():
+            continue
+        try:
+            left = int(word["left"])
+            width = int(word["width"])
+            height = int(word["height"])
+        except (KeyError, ValueError):
+            continue
+        key = (
+            word.get("page_num"),
+            word.get("block_num"),
+            word.get("par_num"),
+            word.get("line_num"),
+        )
+        lines[key].append((left, width, height, word["text"].strip()))
+
+    rows = []
+    for words in lines.values():
+        words.sort(key=lambda word: word[0])
+        cells = []
+        current = ""
+        previous_right = None
+        for left, width, height, text in words:
+            gap = left - previous_right if previous_right is not None else 0
+            if current and gap > max(18, height * 2):
+                cells.append(current)
+                current = text
+            else:
+                current = f"{current} {text}".strip()
+            previous_right = left + width
+        if current:
+            cells.append(current)
+        rows.append(cells)
+    return rows
+
+
+def _check_page_raster_size(page, dpi):
+    scale = dpi / 72
+    width = math.ceil(page.rect.width * scale)
+    height = math.ceil(page.rect.height * scale)
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ConversionFailure("Scanned PDF pages over 40 megapixels can't be processed.")
 
 
 def output_extension(source_ext, target):

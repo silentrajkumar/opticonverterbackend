@@ -8,12 +8,21 @@ from .audio_converter import AUDIO_INPUTS, AUDIO_OUTPUTS, audio_convert
 from .common import ConversionFailure
 from .image_converter import IMAGE_INPUTS, IMAGE_OUTPUTS, image_convert
 from .office_converter import OFFICE_CONVERSIONS, OFFICE_INPUTS, office_convert
-from .pdf_converter import pdf_compress, pdf_pages, pdf_to_editable_docx
+from .pdf_converter import pdf_compress, pdf_pages, pdf_to_editable_docx, pdf_to_excel
 from .text_converter import text_pdf
 from .video_converter import VIDEO_INPUTS, VIDEO_OUTPUTS, video_convert
 
 
-def convert_file(source, output, input_name, target, quality=85, compression=None, compress=False):
+def convert_file(
+    source,
+    output,
+    input_name,
+    target,
+    quality=85,
+    compression=None,
+    compress=False,
+    resize=None,
+):
     source_ext = (
         ".tar.gz" if input_name.lower().endswith(".tar.gz") else Path(input_name).suffix.lower()
     )
@@ -22,11 +31,11 @@ def convert_file(source, output, input_name, target, quality=85, compression=Non
     if compress:
         _compress_file(source, output, source_ext, target, compression, quality)
     elif source_ext == ".pdf":
-        _convert_pdf(source, output, target, input_name)
+        _convert_pdf(source, output, target, input_name, output.parent)
     elif source_ext in IMAGE_INPUTS:
         if target not in IMAGE_OUTPUTS | {".pdf"}:
             raise ConversionFailure(f"Conversion from {source_ext} to {target} is not supported.")
-        image_convert(source, output, target, quality)
+        image_convert(source, output, target, quality, resize)
     elif source_ext in OFFICE_INPUTS:
         if target not in OFFICE_CONVERSIONS[source_ext]:
             raise ConversionFailure(f"Conversion from {source_ext} to {target} is not supported.")
@@ -45,9 +54,11 @@ def convert_file(source, output, input_name, target, quality=85, compression=Non
         )
 
 
-def _convert_pdf(source, output, target, input_name):
+def _convert_pdf(source, output, target, input_name, directory):
     if target == ".docx":
-        pdf_to_editable_docx(source, output, output.parent)
+        pdf_to_editable_docx(source, output, directory)
+    elif target == ".xlsx":
+        pdf_to_excel(source, output, directory)
     elif target == ".pdf":
         pdf_compress(source, output)
     elif target in {".jpg", ".jpeg", ".png"}:
@@ -70,13 +81,10 @@ def _compress_file(source, output, source_ext, target, compression, quality):
                 for name in original.namelist():
                     if safe_member(name):
                         packed.writestr(name, original.read(name))
-    elif source_ext in VIDEO_INPUTS | AUDIO_INPUTS and target == source_ext:
-        if source_ext == ".wav":
-            raise ConversionFailure("WAV audio cannot be compressed while keeping the WAV format.")
-        if source_ext in VIDEO_INPUTS:
-            video_convert(source, output, source_ext, target, compression or 30, quality)
-        else:
-            audio_convert(source, output, source_ext, target, compression or 30)
+    elif source_ext in VIDEO_INPUTS and target in VIDEO_OUTPUTS:
+        video_convert(source, output, source_ext, target, compression or 30, quality)
+    elif source_ext in AUDIO_INPUTS and target in AUDIO_OUTPUTS and target in {source_ext, ".mp3"}:
+        audio_convert(source, output, source_ext, target, compression or 30)
     elif source_ext in ARCHIVE_INPUTS and target in ARCHIVE_OUTPUTS | {source_ext}:
         archive_target = ".tar.gz" if target == ".tgz" else target
         archive_convert(source, output, archive_target)
