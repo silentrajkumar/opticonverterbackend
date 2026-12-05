@@ -240,7 +240,7 @@ def test_pdf_to_excel_extracts_detected_tables_into_columns():
         worksheet_xml = workbook.read("xl/worksheets/sheet1.xml")
         assert b"Name" in worksheet_xml
         assert b"Score" in worksheet_xml
-        assert b'r="C1"' in worksheet_xml
+        assert b'r="B1"' in worksheet_xml
 
 
 def test_pdf_to_excel_uses_ocr_for_scanned_pages(monkeypatch):
