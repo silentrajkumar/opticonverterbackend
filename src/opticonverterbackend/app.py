@@ -898,18 +898,83 @@ def watermark():
         text = request.form.get("text", "").strip()
         if not text:
             raise ValueError("Provide watermark text.")
+        position = request.form.get("position", "diagonal")
+        alignment_options = {
+            "diagonal": "center",
+            "center": "center",
+            "header-left": "left",
+            "header-center": "center",
+            "header-right": "right",
+            "footer-left": "left",
+            "footer-center": "center",
+            "footer-right": "right",
+        }
+        if position not in alignment_options:
+            raise ValueError("Choose a valid watermark placement.")
+        angle = int(request.form.get("angle", "45"))
+        if angle not in {-45, 0, 45, 90}:
+            raise ValueError("Choose a supported watermark direction.")
+        font = request.form.get("font", "Helvetica-Bold")
+        if font not in {
+            "Helvetica",
+            "Helvetica-Bold",
+            "Times-Roman",
+            "Times-Bold",
+            "Courier",
+            "Courier-Bold",
+        }:
+            raise ValueError("Choose a supported watermark font.")
+        font_size = int(request.form.get("font_size", "36"))
+        if not 12 <= font_size <= 72:
+            raise ValueError("Watermark text size must be between 12 and 72 points.")
+        opacity = int(request.form.get("opacity", "25"))
+        if not 5 <= opacity <= 60:
+            raise ValueError("Watermark opacity must be between 5 and 60 percent.")
+        color = request.form.get("color", "#d9252a")
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError("Choose a valid watermark color.")
+
+        from reportlab.lib.colors import HexColor
+
         reader, writer = PdfReader(str(source)), PdfWriter()
         for page in reader.pages:
             width = float(page.mediabox.width)
             height = float(page.mediabox.height)
             overlay = Path(directory) / "watermark.pdf"
             canvas = Canvas(str(overlay), pagesize=(width, height))
+            alignment = alignment_options[position]
+            if position.startswith("header-"):
+                x = (
+                    width / 2
+                    if alignment == "center"
+                    else 36
+                    if alignment == "left"
+                    else width - 36
+                )
+                y = height - 36
+            elif position.startswith("footer-"):
+                x = (
+                    width / 2
+                    if alignment == "center"
+                    else 36
+                    if alignment == "left"
+                    else width - 36
+                )
+                y = 36
+            else:
+                x, y = width / 2, height / 2
             canvas.saveState()
-            canvas.setFillAlpha(0.25)
-            canvas.setFont("Helvetica", 36)
-            canvas.translate(width / 2, height / 2)
-            canvas.rotate(45)
-            canvas.drawCentredString(0, 0, text[:200])
+            canvas.setFillAlpha(opacity / 100)
+            canvas.setFillColor(HexColor(color))
+            canvas.setFont(font, font_size)
+            canvas.translate(x, y)
+            canvas.rotate(angle)
+            if alignment == "left":
+                canvas.drawString(0, 0, text[:200])
+            elif alignment == "right":
+                canvas.drawRightString(0, 0, text[:200])
+            else:
+                canvas.drawCentredString(0, 0, text[:200])
             canvas.restoreState()
             canvas.save()
             watermark_page = PdfReader(str(overlay)).pages[0]

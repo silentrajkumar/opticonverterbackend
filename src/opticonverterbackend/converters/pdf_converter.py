@@ -157,8 +157,24 @@ def pdf_to_excel(source, output, directory):
             row_index = 0
             tables = page.find_tables().tables
             for table in tables:
-                for cells in table.extract():
-                    worksheet.write_row(row_index, 0, [cell or "" for cell in cells])
+                rows = table.extract()
+                column_count = max((len(cells) for cells in rows), default=0)
+                nonempty_columns = [
+                    column
+                    for column in range(column_count)
+                    if any(
+                        column < len(cells) and str(cells[column] or "").strip() for cells in rows
+                    )
+                ]
+                for cells in rows:
+                    worksheet.write_row(
+                        row_index,
+                        0,
+                        [
+                            cells[column] or "" if column < len(cells) else ""
+                            for column in nonempty_columns
+                        ],
+                    )
                     row_index += 1
                     extracted_rows += 1
                 row_index += 1
