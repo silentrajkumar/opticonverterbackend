@@ -7,13 +7,17 @@ import ssl
 import tempfile
 import time
 import zipfile
-from email.message import EmailMessage
+from email.message import EmailMessage, Message
+from http.client import HTTPException
 from pathlib import Path
 from threading import Lock
-from urllib.parse import urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from flask import Flask, jsonify, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.utils import secure_filename
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
 from reportlab.pdfgen.canvas import Canvas
@@ -70,6 +74,10 @@ FEEDBACK_TOPICS = {
 FEEDBACK_RATE_LIMIT = {}
 PASSWORD_UNLOCK_FAILURES = {}
 PASSWORD_UNLOCK_FAILURES_LOCK = Lock()
+FILE_IMPORT_REQUESTS = {}
+FILE_IMPORT_REQUESTS_LOCK = Lock()
+FILE_IMPORT_RATE_LIMIT = 20
+FILE_IMPORT_RATE_WINDOW_SECONDS = 3600
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
@@ -436,6 +444,151 @@ def send_result(directory, output, download_name):
 @app.get("/health")
 def health():
     return jsonify(status="ok")
+
+
+class ProviderRedirectHandler(HTTPRedirectHandler):
+    def __init__(self, provider):
+        super().__init__()
+        self.provider = provider
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_provider_url(newurl, self.provider):
+            raise ValueError("The file provider redirected to an unsupported download host.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _is_allowed_provider_url(url, provider):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port:
+        return False
+    if provider == "google-drive":
+        return host in {"drive.google.com", "drive.usercontent.google.com"} or host.endswith(
+            ".googleusercontent.com"
+        )
+    if provider == "dropbox":
+        return (
+            host == "dropbox.com"
+            or host.endswith(".dropbox.com")
+            or host.endswith(".dropboxusercontent.com")
+        )
+    return False
+
+
+def _normalize_provider_share_url(provider, url):
+    if not isinstance(url, str) or len(url) > 2_000:
+        raise ValueError("Paste a valid shared file link.")
+    parsed = urlparse(url.strip())
+    if not _is_allowed_provider_url(url.strip(), provider):
+        raise ValueError("Use an HTTPS shared link from the selected provider.")
+
+    if provider == "google-drive":
+        query = parse_qs(parsed.query)
+        match = re.search(r"/(?:file/d|uc)/([A-Za-z0-9_-]{10,})", parsed.path)
+        file_id = (match.group(1) if match else "") or (query.get("id") or [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{10,}", file_id):
+            raise ValueError("Use a Google Drive file link, not a folder or document link.")
+        return "https://drive.google.com/uc?" + urlencode({"export": "download", "id": file_id})
+
+    if provider == "dropbox":
+        if not (parsed.path.startswith("/s/") or parsed.path.startswith("/scl/fi/")):
+            raise ValueError("Use a Dropbox shared-file link, not a folder link.")
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        query["dl"] = ["1"]
+        return urlunparse(parsed._replace(query=urlencode(query, doseq=True)))
+
+    raise ValueError("Choose Google Drive or Dropbox.")
+
+
+def _allow_file_import_request(client_ip):
+    now = time.time()
+    with FILE_IMPORT_REQUESTS_LOCK:
+        recent = [
+            timestamp
+            for timestamp in FILE_IMPORT_REQUESTS.get(client_ip, [])
+            if now - timestamp < FILE_IMPORT_RATE_WINDOW_SECONDS
+        ]
+        if len(recent) >= FILE_IMPORT_RATE_LIMIT:
+            FILE_IMPORT_REQUESTS[client_ip] = recent
+            return False
+        recent.append(now)
+        FILE_IMPORT_REQUESTS[client_ip] = recent
+        return True
+
+
+@app.post("/api/import-file")
+def import_shared_file():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return fail("Send a provider and shared file link.")
+    provider = payload.get("provider")
+    if not isinstance(provider, str) or provider not in {"google-drive", "dropbox"}:
+        return fail("Choose Google Drive or Dropbox.")
+    if not _allow_file_import_request(request.remote_addr or "unknown"):
+        return fail("Too many cloud imports. Try again later.", 429)
+
+    try:
+        shared_url = _normalize_provider_share_url(provider, payload.get("url"))
+        opener = build_opener(ProviderRedirectHandler(provider))
+        file_request = Request(
+            shared_url,
+            headers={
+                "Accept": "*/*",
+                "User-Agent": "Mozilla/5.0 (compatible; OptiConverter/1.0)",
+            },
+        )
+        with opener.open(file_request, timeout=25) as remote_file:
+            content_type = remote_file.headers.get_content_type()
+            content_length = remote_file.headers.get("Content-Length")
+            if content_length and int(content_length) > MAX_UPLOAD_BYTES:
+                return fail("The shared file is over the 50 MB upload limit.", 413)
+            if content_type in {"text/html", "application/json", "text/xml"}:
+                return fail(
+                    "This shared link did not return a file. Check its sharing permissions."
+                )
+            file_bytes = remote_file.read(MAX_UPLOAD_BYTES + 1)
+            disposition = Message()
+            disposition["content-disposition"] = remote_file.headers.get("Content-Disposition", "")
+            filename = disposition.get_filename()
+            if not filename:
+                filename = Path(urlparse(remote_file.geturl()).path).name
+
+        if len(file_bytes) > MAX_UPLOAD_BYTES:
+            return fail("The shared file is over the 50 MB upload limit.", 413)
+        filename = secure_filename(filename or "")
+        supported_extensions = (
+            IMAGE_INPUTS
+            | OFFICE_INPUTS
+            | VIDEO_INPUTS
+            | AUDIO_INPUTS
+            | ARCHIVE_INPUTS
+            | {".pdf", ".txt", ".md"}
+        )
+        extension = (
+            ".tar.gz" if filename.lower().endswith(".tar.gz") else Path(filename).suffix.lower()
+        )
+        if not filename or extension not in supported_extensions:
+            return fail("The shared file name must include a supported file extension.")
+        if not file_bytes:
+            return fail("The shared file is empty.")
+
+        directory = tempfile.mkdtemp(prefix="opticonverter-cloud-import-")
+        source = Path(directory) / filename
+        source.write_bytes(file_bytes)
+        return send_result(directory, source, filename)
+    except HTTPError as error:
+        if error.code in {401, 403, 404}:
+            return fail(
+                "Could not access this file. Enable access for anyone with the shared link."
+            )
+        return fail("The cloud provider could not download this file right now.", 502)
+    except (HTTPException, TimeoutError, URLError, ValueError) as error:
+        message = (
+            str(error)
+            if isinstance(error, ValueError)
+            else "The cloud provider could not download this file right now."
+        )
+        return fail(message or "The shared file could not be imported.", 400)
 
 
 @app.post("/ai/chat")
