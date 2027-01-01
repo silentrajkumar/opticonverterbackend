@@ -10,6 +10,6 @@ services:
       SMTP_USERNAME: ${SMTP_USERNAME:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       FEEDBACK_FROM_EMAIL: ${FEEDBACK_FROM_EMAIL:-opticonverter@gmail.com}
-      FEEDBACK_TO_EMAIL: ${FEEDBACK_TO_EMAIL:-opticonverter@gmail.com}
+      FEEDBACK_TO_EMAIL: ${FEEDBACK_TO_EMAIL:-support@opticonverter.com}
     ports:
       - "127.0.0.1:8000:8000"

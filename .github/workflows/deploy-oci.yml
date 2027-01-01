@@ -103,7 +103,7 @@ jobs:
             set_env SMTP_USERNAME opticonverter@gmail.com
             set_env SMTP_PASSWORD "$smtp_password"
             set_env FEEDBACK_FROM_EMAIL opticonverter@gmail.com
-            set_env FEEDBACK_TO_EMAIL opticonverter@gmail.com
+            set_env FEEDBACK_TO_EMAIL support@opticonverter.com
             chmod 600 .env.production
           fi
 

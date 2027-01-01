@@ -339,10 +339,10 @@ def send_feedback_email(topic, name, reply_email, message, page):
     smtp_username = os.environ.get("SMTP_USERNAME", "")
     smtp_password = os.environ.get("SMTP_PASSWORD", "")
     sender = os.environ.get("FEEDBACK_FROM_EMAIL", smtp_username)
-    recipient = os.environ.get("FEEDBACK_TO_EMAIL", "opticonverter@gmail.com")
+    recipient = os.environ.get("FEEDBACK_TO_EMAIL", "support@opticonverter.com")
     if not smtp_username or not smtp_password or not sender:
         raise RuntimeError(
-            "Feedback email delivery is not configured. Email opticonverter@gmail.com directly."
+            "Feedback email delivery is not configured. Email support@opticonverter.com directly."
         )
 
     email_message = EmailMessage()
@@ -729,7 +729,7 @@ def feedback():
 
     if not os.environ.get("SMTP_USERNAME") or not os.environ.get("SMTP_PASSWORD"):
         return fail(
-            "Feedback email delivery is not configured. Email opticonverter@gmail.com directly.",
+            "Feedback email delivery is not configured. Email support@opticonverter.com directly.",
             503,
         )
     if feedback_rate_limited(request.remote_addr or "unknown"):
@@ -741,7 +741,7 @@ def feedback():
     except (smtplib.SMTPException, OSError, ValueError):
         app.logger.exception("Feedback email delivery failed")
         return fail(
-            "We could not deliver your feedback right now. Please email opticonverter@gmail.com directly.",
+            "We could not deliver your feedback right now. Please email support@opticonverter.com directly.",
             502,
         )
 
