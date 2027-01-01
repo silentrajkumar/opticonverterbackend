@@ -48,6 +48,23 @@ from .converters.pdf_converter import (
     pdf_split,
     pdf_to_editable_docx,
 )
+from .converters.pdf_tools import (
+    pdf_add_page_numbers,
+    pdf_annotate,
+    pdf_compare,
+    pdf_crop,
+    pdf_forms,
+    pdf_ocr_searchable,
+    pdf_organize,
+    pdf_protect,
+    pdf_redact,
+    pdf_repair,
+    pdf_sign_certificate,
+    pdf_sign_visual,
+    pdf_to_markdown,
+    pdf_to_pdfa,
+    pdf_to_pptx,
+)
 from .converters.document_security import (
     MAX_PASSWORD_LENGTH,
     PasswordRemovalError,
@@ -1141,6 +1158,218 @@ def watermark():
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
         return fail(str(exc), 422)
+
+
+def _process_pdf_upload(filename, processor, extension=".pdf", pass_directory=False):
+    directory = None
+    try:
+        directory, source, stem = checked_upload()
+        output = Path(directory) / f"{stem}-{filename}{extension}"
+        if pass_directory:
+            processor(source, output, directory)
+        else:
+            processor(source, output)
+        checked_output(output)
+        return send_result(directory, output, output.name)
+    except (ValueError, RuntimeError, OSError, PdfReadError) as exc:
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+        return fail(str(exc), 422)
+
+
+@app.post("/pdf/organize")
+def organize_pdf():
+    return _process_pdf_upload(
+        "organized",
+        lambda source, output: pdf_organize(source, output, request.form.get("pages", "")),
+    )
+
+
+@app.post("/pdf/page-numbers")
+def number_pdf_pages():
+    return _process_pdf_upload(
+        "numbered",
+        lambda source, output: pdf_add_page_numbers(
+            source,
+            output,
+            request.form.get("start", "1"),
+            request.form.get("prefix", "").strip()[:24],
+            request.form.get("position", "bottom-center"),
+        ),
+    )
+
+
+@app.post("/pdf/protect")
+def protect_pdf():
+    return _process_pdf_upload(
+        "protected",
+        lambda source, output: pdf_protect(source, output, request.form.get("password", "")),
+    )
+
+
+@app.post("/pdf/crop")
+def crop_pdf():
+    return _process_pdf_upload(
+        "cropped",
+        lambda source, output: pdf_crop(
+            source,
+            output,
+            request.form.get("top", "0"),
+            request.form.get("right", "0"),
+            request.form.get("bottom", "0"),
+            request.form.get("left", "0"),
+        ),
+    )
+
+
+@app.post("/pdf/ocr-searchable")
+def make_pdf_searchable():
+    return _process_pdf_upload("searchable", pdf_ocr_searchable, pass_directory=True)
+
+
+@app.post("/pdf/repair")
+def repair_pdf():
+    return _process_pdf_upload("repaired", lambda source, output: pdf_repair(source, output))
+
+
+@app.post("/pdf/compare")
+def compare_pdfs():
+    directory = None
+    try:
+        first, second = request.files.get("file"), request.files.get("second_file")
+        if not first or not first.filename or not second or not second.filename:
+            raise ValueError("Upload two PDFs to compare.")
+        if not first.filename.lower().endswith(".pdf") or not second.filename.lower().endswith(
+            ".pdf"
+        ):
+            raise ValueError("Only PDF files are supported.")
+        directory = tempfile.mkdtemp(prefix="opticonverter-")
+        first_path = Path(directory) / "first.pdf"
+        second_path = Path(directory) / "second.pdf"
+        first.save(first_path)
+        second.save(second_path)
+        if not first_path.stat().st_size or not second_path.stat().st_size:
+            raise ValueError("Both PDFs must contain data.")
+        output = Path(directory) / "comparison.pdf"
+        pdf_compare(first_path, second_path, output)
+        checked_output(output)
+        return send_result(directory, output, "comparison.pdf")
+    except (ValueError, RuntimeError, OSError, PdfReadError) as exc:
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+        return fail(str(exc), 422)
+
+
+@app.post("/pdf/to-pptx")
+def pdf_to_powerpoint():
+    return _process_pdf_upload(
+        "powerpoint",
+        lambda source, output, directory: pdf_to_pptx(
+            source, output, request.form.get("mode", "visual"), directory
+        ),
+        ".pptx",
+        pass_directory=True,
+    )
+
+
+@app.post("/pdf/to-pdfa")
+def convert_pdf_to_pdfa():
+    return _process_pdf_upload(
+        "pdfa",
+        lambda source, output, directory: pdf_to_pdfa(source, output, directory),
+        pass_directory=True,
+    )
+
+
+@app.post("/pdf/annotate")
+def annotate_pdf():
+    def annotate(source, output, directory):
+        uploaded_image = request.files.get("image")
+        image_path = None
+        if uploaded_image and uploaded_image.filename:
+            if Path(uploaded_image.filename).suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+                raise ValueError("Annotation images must be PNG or JPG files.")
+            image_path = (
+                Path(directory) / f"annotation-image{Path(uploaded_image.filename).suffix.lower()}"
+            )
+            uploaded_image.save(image_path)
+        pdf_annotate(
+            source,
+            output,
+            request.form.get("annotations", ""),
+            image_path,
+        )
+
+    return _process_pdf_upload("annotated", annotate, pass_directory=True)
+
+
+@app.post("/pdf/redact")
+def redact_pdf():
+    return _process_pdf_upload(
+        "redacted",
+        lambda source, output: pdf_redact(source, output, request.form.get("redactions", "")),
+    )
+
+
+@app.post("/pdf/sign")
+def sign_pdf():
+    def sign(source, output, directory):
+        mode = request.form.get("mode", "visual")
+        if mode == "visual":
+            signature = request.files.get("signature")
+            if not signature or not signature.filename:
+                raise ValueError("Upload a PNG or JPG signature image.")
+            if Path(signature.filename).suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+                raise ValueError("Signature images must be PNG or JPG files.")
+            signature_path = (
+                Path(directory) / f"signature-image{Path(signature.filename).suffix.lower()}"
+            )
+            signature.save(signature_path)
+            pdf_sign_visual(
+                source,
+                output,
+                signature_path,
+                request.form.get("page", "1"),
+                request.form.get("x", "36"),
+                request.form.get("y", "700"),
+                request.form.get("width", "180"),
+                request.form.get("height", "48"),
+            )
+        elif mode == "certificate":
+            certificate = request.files.get("certificate")
+            if not certificate or not certificate.filename:
+                raise ValueError("Upload a PKCS#12 certificate file (.p12 or .pfx).")
+            if Path(certificate.filename).suffix.lower() not in {".p12", ".pfx"}:
+                raise ValueError("Use a PKCS#12 certificate file (.p12 or .pfx).")
+            certificate_path = Path(directory) / "signing-certificate.p12"
+            certificate.save(certificate_path)
+            pdf_sign_certificate(
+                source, output, certificate_path, request.form.get("certificate_password", "")
+            )
+        else:
+            raise ValueError("Choose visual or certificate signing.")
+
+    return _process_pdf_upload("signed", sign, pass_directory=True)
+
+
+@app.post("/pdf/forms")
+def update_pdf_forms():
+    return _process_pdf_upload(
+        "form",
+        lambda source, output: pdf_forms(
+            source,
+            output,
+            request.form.get("mode", "fill"),
+            request.form.get("fields", ""),
+        ),
+    )
+
+
+@app.post("/pdf/to-markdown")
+def pdf_to_markdown_file():
+    return _process_pdf_upload(
+        "markdown", lambda source, output: pdf_to_markdown(source, output), ".md"
+    )
 
 
 @app.errorhandler(413)

@@ -7,6 +7,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       ffmpeg \
       ghostscript \
+      icc-profiles-free \
       libreoffice-writer \
       libreoffice-calc \
       libreoffice-impress \
