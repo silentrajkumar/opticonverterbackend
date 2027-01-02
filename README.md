@@ -132,7 +132,7 @@ Uploads are limited to 50 MB, generated files to 100 MB, decoded images and OCR 
 
 ### Feedback email delivery
 
-Feedback is sent through Gmail SMTP. Configure `SMTP_USERNAME` and `SMTP_PASSWORD` on the API service; use a Google App Password for the `opticonverter@gmail.com` account. Set `FEEDBACK_FROM_EMAIL` to that account and `FEEDBACK_TO_EMAIL` to `opticonverter@gmail.com`. Never commit the SMTP password. The endpoint returns an error when SMTP is not configured, rather than reporting feedback as sent.
+Feedback is sent through Gmail SMTP. Configure `SMTP_USERNAME` and `SMTP_PASSWORD` on the API service; use a Google App Password for the configured sender account. Set `FEEDBACK_FROM_EMAIL` to that account and `FEEDBACK_TO_EMAIL` to `support@opticonverter.com`. Never commit the SMTP password. The endpoint returns an error when SMTP is not configured, rather than reporting feedback as sent.
 
 ## Docker
 
