@@ -9,7 +9,7 @@ from .common import ConversionFailure
 from .image_converter import IMAGE_INPUTS, IMAGE_OUTPUTS, image_convert
 from .office_converter import OFFICE_CONVERSIONS, OFFICE_INPUTS, office_convert
 from .pdf_converter import pdf_compress, pdf_pages, pdf_to_editable_docx, pdf_to_excel
-from .text_converter import text_pdf
+from .text_converter import html_pdf, text_pdf
 from .video_converter import VIDEO_INPUTS, VIDEO_OUTPUTS, video_convert
 
 
@@ -40,6 +40,8 @@ def convert_file(
         if target not in OFFICE_CONVERSIONS[source_ext]:
             raise ConversionFailure(f"Conversion from {source_ext} to {target} is not supported.")
         office_convert(source, output, target, output.parent)
+    elif source_ext in {".html", ".htm"} and target == ".pdf":
+        html_pdf(source, output)
     elif source_ext in {".txt", ".md"} and target == ".pdf":
         text_pdf(source, output)
     elif source_ext in VIDEO_INPUTS and target in VIDEO_OUTPUTS | AUDIO_OUTPUTS | {".gif"}:
@@ -72,7 +74,7 @@ def _convert_pdf(source, output, target, input_name, directory):
 
 def _compress_file(source, output, source_ext, target, compression, quality):
     if source_ext == ".pdf" and target == source_ext:
-        pdf_compress(source, output)
+        pdf_compress(source, output, compression)
     elif source_ext in IMAGE_INPUTS and target in IMAGE_OUTPUTS:
         image_convert(source, output, target, max(30, 100 - (compression or 30)))
     elif source_ext in {".docx", ".pptx", ".xlsx"} and target == source_ext:

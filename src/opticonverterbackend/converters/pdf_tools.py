@@ -3,6 +3,8 @@
 import csv
 import json
 import math
+import re
+import zipfile
 from io import BytesIO, StringIO
 from pathlib import Path
 
@@ -14,6 +16,63 @@ from .common import ConversionFailure, run, tool
 
 MAX_PDF_PAGES = 200
 MAX_PDF_ANNOTATIONS = 100
+
+
+def split_ranges(source, output, ranges, interval, size_limit):
+    reader = PdfReader(str(source))
+    if reader.is_encrypted:
+        raise ConversionFailure("Encrypted PDFs cannot be split.")
+    count = len(reader.pages)
+    if interval:
+        if ranges or not re.fullmatch(r"[1-9][0-9]{0,5}", interval):
+            raise ConversionFailure("Choose a positive whole number of pages per file.")
+        step = int(interval)
+        if (count + step - 1) // step > MAX_PDF_PAGES:
+            raise ConversionFailure("Choose a larger interval to produce at most 200 files.")
+        parts = [(i, min(count, i + step - 1)) for i in range(1, count + 1, step)]
+    else:
+        if not 1 <= len(ranges) <= 10:
+            raise ConversionFailure("Choose between 1 and 10 page ranges.")
+        parts = []
+        for item in ranges:
+            if not re.fullmatch(r"[0-9]{1,6}-[0-9]{1,6}", item):
+                raise ConversionFailure("Enter whole page numbers for each range.")
+            start, end = map(int, item.split("-"))
+            if not 1 <= start <= end <= count:
+                raise ConversionFailure(f"Choose a valid range between 1 and {count}.")
+            parts.append((start, end))
+    with zipfile.ZipFile(output, "w") as archive:
+        for index, (start, end) in enumerate(parts, 1):
+            writer = PdfWriter()
+            for page in reader.pages[start - 1 : end]:
+                writer.add_page(page)
+            stream = BytesIO()
+            writer.write(stream)
+            if archive.fp.tell() + stream.tell() > size_limit:
+                raise ConversionFailure("The split files exceed the output size limit.")
+            archive.writestr(f"part-{index}-pages-{start}-{end}.pdf", stream.getbuffer())
+
+
+def rotate_selected_pages(source, output, selections):
+    reader = PdfReader(str(source))
+    if reader.is_encrypted:
+        raise ConversionFailure("Encrypted PDFs cannot be rotated.")
+    if not 1 <= len(selections) <= MAX_PDF_PAGES:
+        raise ConversionFailure("Select between 1 and 200 pages to rotate.")
+    rotations = {}
+    for item in selections:
+        if not re.fullmatch(r"[1-9][0-9]{0,5}:(90|180|270)", item):
+            raise ConversionFailure("Choose a page and a quarter-turn rotation.")
+        number, angle = map(int, item.split(":"))
+        if number > len(reader.pages) or number in rotations:
+            raise ConversionFailure("Choose distinct pages in the document.")
+        rotations[number] = angle
+    writer = PdfWriter()
+    for number, page in enumerate(reader.pages, 1):
+        if number in rotations:
+            page.rotate(rotations[number])
+        writer.add_page(page)
+    writer.write(str(output))
 
 
 def _open_pdf(source):

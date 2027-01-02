@@ -49,6 +49,8 @@ from .converters.pdf_converter import (
     pdf_to_editable_docx,
 )
 from .converters.pdf_tools import (
+    rotate_selected_pages,
+    split_ranges,
     pdf_add_page_numbers,
     pdf_annotate,
     pdf_compare,
@@ -1175,6 +1177,31 @@ def _process_pdf_upload(filename, processor, extension=".pdf", pass_directory=Fa
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
         return fail(str(exc), 422)
+
+
+@app.post("/pdf/split-ranges")
+def split_pdf_ranges():
+    return _process_pdf_upload(
+        "ranges",
+        lambda source, output: split_ranges(
+            source,
+            output,
+            request.form.getlist("range"),
+            request.form.get("interval"),
+            MAX_OUTPUT_BYTES,
+        ),
+        extension=".zip",
+    )
+
+
+@app.post("/pdf/rotate-pages")
+def rotate_pdf_pages():
+    return _process_pdf_upload(
+        "rotated",
+        lambda source, output: rotate_selected_pages(
+            source, output, request.form.getlist("rotation")
+        ),
+    )
 
 
 @app.post("/pdf/organize")

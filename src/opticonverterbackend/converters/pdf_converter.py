@@ -68,14 +68,27 @@ def pdf_pages(source, output, target, output_stem=None):
             archive.write(page, f"{output_stem or source.stem}-{index}.{extension}")
 
 
-def pdf_compress(source, output):
-    compressed = output.with_name("compressed.pdf")
+def pdf_compress(source, output, strength=None):
+    compressed = output.with_name("compression-candidate.pdf")
+    options = ["-dPDFSETTINGS=/ebook"]
+    if strength is not None:
+        # A reduction percentage is a target. Image resolution controls the tradeoff.
+        dpi = max(72, round(300 - 2.6 * strength))
+        options = [
+            "-dPDFSETTINGS=/printer" if strength < 25 else "-dPDFSETTINGS=/ebook",
+            "-dDownsampleColorImages=true",
+            "-dDownsampleGrayImages=true",
+            f"-dColorImageResolution={dpi}",
+            f"-dGrayImageResolution={dpi}",
+            "-dColorImageDownsampleThreshold=1.0",
+            "-dGrayImageDownsampleThreshold=1.0",
+        ]
     run(
         [
             tool("gs"),
             "-sDEVICE=pdfwrite",
             "-dCompatibilityLevel=1.4",
-            "-dPDFSETTINGS=/ebook",
+            *options,
             "-dNOPAUSE",
             "-dQUIET",
             "-dBATCH",

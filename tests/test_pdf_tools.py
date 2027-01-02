@@ -1,5 +1,6 @@
 import json
 import shutil
+import zipfile
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -16,7 +17,7 @@ from pptx import Presentation
 from pypdf import PdfReader
 
 from opticonverterbackend.app import app
-from opticonverterbackend.converters import pdf_tools
+from opticonverterbackend.converters import pdf_converter, pdf_tools
 
 
 def create_pdf(path, labels=("Page one", "Page two")):
@@ -28,6 +29,82 @@ def create_pdf(path, labels=("Page one", "Page two")):
     document.save(path)
     document.close()
     return path
+
+
+def test_html_to_pdf_uses_only_visible_document_text():
+    html = b"""<head><title>Exclude title</title></head>
+    <h1>Meeting notes</h1><p>Research &amp; planning</p><script>exclude script</script>
+    <img src="https://example.invalid/photo.png">"""
+    response = app.test_client().post(
+        "/convert?format=.pdf", data={"file": (BytesIO(html), "notes.html")}
+    )
+    assert response.status_code == 200
+    text = PdfReader(BytesIO(response.data)).pages[0].extract_text()
+    assert "Meeting notes" in text and "Research & planning" in text
+    assert "exclude" not in text.lower()
+
+
+def test_pdf_compression_strength_changes_image_resolution(tmp_path, monkeypatch):
+    source = create_pdf(tmp_path / "source.pdf")
+    commands = []
+
+    def record_command(args, **kwargs):
+        commands.append(args)
+        (tmp_path / "compression-candidate.pdf").write_bytes(b"candidate")
+
+    monkeypatch.setattr(pdf_converter, "run", record_command)
+    monkeypatch.setattr(pdf_converter, "tool", lambda name: name)
+    for strength in [None, 15, 65]:
+        pdf_converter.pdf_compress(source, tmp_path / "out.pdf", strength)
+    assert "-dPDFSETTINGS=/ebook" in commands[0]
+    assert "-dColorImageResolution=261" in commands[1]
+    assert "-dColorImageResolution=131" in commands[2]
+
+
+def test_split_ranges_and_interval(tmp_path):
+    source = create_pdf(tmp_path / "source.pdf", ("First", "Second", "Third"))
+    client = app.test_client()
+    for options, lengths in [
+        ({"range": ["2-3", "1-1"]}, [2, 1]),
+        ({"interval": "2"}, [2, 1]),
+        ({"interval": "1"}, [1, 1, 1]),
+    ]:
+        response = client.post(
+            "/pdf/split-ranges", data={**options, "file": (BytesIO(source.read_bytes()), "a.pdf")}
+        )
+        assert response.status_code == 200, response.data
+        with zipfile.ZipFile(BytesIO(response.data)) as archive:
+            assert [
+                len(PdfReader(BytesIO(archive.read(item))).pages) for item in archive.namelist()
+            ] == lengths
+
+
+def test_rotate_specific_pages(tmp_path):
+    source = create_pdf(tmp_path / "source.pdf", ("First", "Second", "Third"))
+    response = app.test_client().post(
+        "/pdf/rotate-pages",
+        data={"file": (BytesIO(source.read_bytes()), "a.pdf"), "rotation": ["1:90", "3:270"]},
+    )
+    assert response.status_code == 200
+    assert [page.rotation for page in PdfReader(BytesIO(response.data)).pages] == [90, 0, 270]
+
+
+@pytest.mark.parametrize(
+    "path,options",
+    [
+        ("split-ranges", {"interval": "0"}),
+        ("split-ranges", {"range": ["2-1"]}),
+        ("split-ranges", {"range": ["1-3"]}),
+        ("rotate-pages", {"rotation": ["2:45"]}),
+        ("rotate-pages", {"rotation": ["1:90", "1:180"]}),
+    ],
+)
+def test_reject_invalid_page_choices(tmp_path, path, options):
+    source = create_pdf(tmp_path / "source.pdf")
+    response = app.test_client().post(
+        f"/pdf/{path}", data={**options, "file": (BytesIO(source.read_bytes()), "a.pdf")}
+    )
+    assert response.status_code == 422
 
 
 def test_pdf_organize_reorders_and_drops_pages(tmp_path):
